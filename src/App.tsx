@@ -544,6 +544,7 @@ const STORAGE_KEYS = {
   products: 'urbanshop_products_v3',
   zones: 'urbanshop_zones_v3',
   orders: 'urbanshop_orders_v3',
+  pendingOrders: 'urbanshop_pending_orders_v3',
 };
 
 function loadFromStorage<T>(key: string, fallback: T): T {
@@ -590,6 +591,240 @@ function compressImage(file: File, maxSize = 800, outType = 'image/jpeg', qualit
     };
     reader.readAsDataURL(file);
   });
+}
+
+// ==================== SUPABASE (REST) ====================
+
+// @ts-ignore - os tipos do Vite podem nao estar instalados
+const ENV_SUPABASE_URL: string | undefined = import.meta.env?.VITE_SUPABASE_URL;
+// @ts-ignore - os tipos do Vite podem nao estar instalados
+const ENV_SUPABASE_KEY: string | undefined = import.meta.env?.VITE_SUPABASE_ANON_KEY;
+
+const SUPABASE_URL = (ENV_SUPABASE_URL ?? '').trim().replace(/\/+$/, '');
+const SUPABASE_ANON_KEY = (ENV_SUPABASE_KEY ?? '').trim();
+const SUPABASE_ENABLED = /^https?:\/\//.test(SUPABASE_URL) && SUPABASE_ANON_KEY.length > 0;
+
+type SyncStatus = 'local' | 'syncing' | 'online' | 'offline';
+
+const SYNC_LABELS: Record<SyncStatus, string> = {
+  local: 'Modo local (Supabase não configurado)',
+  syncing: 'A sincronizar com o Supabase...',
+  online: 'Sincronizado com o Supabase',
+  offline: 'Sem ligação ao Supabase — a usar dados locais',
+};
+
+interface SettingsRow {
+  id: string;
+  store_name: string | null;
+  slogan: string | null;
+  whatsapp_number: string | null;
+  logo_url: string | null;
+  theme: string | null;
+}
+
+interface CategoryRow {
+  name: string;
+}
+
+interface ProductRow {
+  id: string;
+  name: string;
+  category: string;
+  price: number | string;
+  stock: number | string;
+  description: string | null;
+  image: string | null;
+  in_stock: boolean | null;
+}
+
+interface ZoneRow {
+  id: string;
+  name: string;
+  fee: number | string;
+  estimated_time: string | null;
+}
+
+interface OrderRow {
+  id: string;
+  created_at: string;
+  customer_name: string | null;
+  customer_phone: string | null;
+  zone_name: string | null;
+  delivery_fee: number | string | null;
+  items: Order['items'] | null;
+  subtotal: number | string | null;
+  total: number | string | null;
+  payment_method: string | null;
+  status: string | null;
+}
+
+const PAYMENT_METHODS: PaymentMethod[] = ['cash', 'mpesa', 'emola', 'mkesh'];
+const ORDER_STATUSES: OrderStatus[] = ['Pendente', 'Confirmada', 'Em Entrega', 'Entregue', 'Cancelada'];
+
+function isTheme(value: string | null | undefined): value is StoreTheme {
+  return value === 'classic' || value === 'warm' || value === 'dark';
+}
+
+function sbHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = {
+    apikey: SUPABASE_ANON_KEY,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+  // As chaves antigas (JWT) vao tambem em Authorization; as novas "sb_publishable_" nao.
+  if (SUPABASE_ANON_KEY.split('.').length === 3) {
+    headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+  }
+  return headers;
+}
+
+async function sbFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { ...init, signal: controller.signal });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Supabase ${res.status}: ${detail.slice(0, 200)}`);
+    }
+    return res;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sbSelect<T>(table: string, query = 'select=*'): Promise<T[]> {
+  const res = await sbFetch(`${table}?${query}`, { headers: sbHeaders() });
+  return (await res.json()) as T[];
+}
+
+async function sbUpsert(table: string, rows: Record<string, unknown>[], onConflict: string): Promise<void> {
+  if (rows.length === 0) return;
+  await sbFetch(`${table}?on_conflict=${encodeURIComponent(onConflict)}`, {
+    method: 'POST',
+    headers: sbHeaders({ Prefer: 'resolution=merge-duplicates,return=minimal' }),
+    body: JSON.stringify(rows),
+  });
+}
+
+async function sbDelete(table: string, column: string, value: string): Promise<void> {
+  await sbFetch(`${table}?${column}=eq.${encodeURIComponent(value)}`, {
+    method: 'DELETE',
+    headers: sbHeaders({ Prefer: 'return=minimal' }),
+  });
+}
+
+// A palavra-passe de administrador NAO vai para o Supabase (a tabela e legivel com a chave publica).
+function settingsToRow(s: StoreSettings): Record<string, unknown> {
+  return {
+    id: 'main',
+    store_name: s.storeName,
+    slogan: s.slogan,
+    whatsapp_number: s.whatsappNumber,
+    logo_url: s.logoUrl,
+    theme: s.theme ?? 'classic',
+  };
+}
+
+function mergeRemoteSettings(prev: StoreSettings, row: SettingsRow): StoreSettings {
+  return {
+    ...prev,
+    storeName: row.store_name || prev.storeName,
+    slogan: row.slogan || prev.slogan,
+    whatsappNumber: row.whatsapp_number || prev.whatsappNumber,
+    logoUrl: row.logo_url ?? '',
+    theme: isTheme(row.theme) ? row.theme : prev.theme,
+  };
+}
+
+function productToRow(p: Product): Record<string, unknown> {
+  return {
+    id: p.id,
+    name: p.name,
+    category: p.category,
+    price: p.price,
+    stock: p.stock,
+    description: p.description,
+    image: p.image,
+    in_stock: p.inStock && p.stock > 0,
+  };
+}
+
+function rowToProduct(r: ProductRow): Product {
+  const stock = Math.max(0, Math.floor(Number(r.stock) || 0));
+  return {
+    id: r.id,
+    name: r.name,
+    category: r.category,
+    price: Number(r.price) || 0,
+    stock,
+    description: r.description ?? '',
+    image: r.image ?? '',
+    inStock: (r.in_stock ?? true) && stock > 0,
+  };
+}
+
+function zoneToRow(z: DeliveryZone): Record<string, unknown> {
+  return { id: z.id, name: z.name, fee: z.fee, estimated_time: z.estimatedTime };
+}
+
+function rowToZone(r: ZoneRow): DeliveryZone {
+  return {
+    id: r.id,
+    name: r.name,
+    fee: Number(r.fee) || 0,
+    estimatedTime: r.estimated_time ?? '',
+  };
+}
+
+function orderToRow(o: Order): Record<string, unknown> {
+  const validDate = !Number.isNaN(Date.parse(o.createdAt));
+  return {
+    id: o.id,
+    created_at: validDate ? new Date(o.createdAt).toISOString() : new Date().toISOString(),
+    customer_name: o.customerName,
+    customer_phone: o.customerPhone,
+    zone_name: o.zoneName,
+    delivery_fee: o.deliveryFee,
+    items: o.items,
+    subtotal: o.subtotal,
+    total: o.total,
+    payment_method: o.paymentMethod,
+    status: o.status,
+  };
+}
+
+function rowToOrder(r: OrderRow): Order {
+  const method = PAYMENT_METHODS.find((m) => m === r.payment_method) ?? 'cash';
+  const status = ORDER_STATUSES.find((s) => s === r.status) ?? 'Pendente';
+  return {
+    id: r.id,
+    createdAt: r.created_at,
+    customerName: r.customer_name ?? '',
+    customerPhone: r.customer_phone ?? '',
+    zoneName: r.zone_name ?? '',
+    deliveryFee: Number(r.delivery_fee) || 0,
+    items: Array.isArray(r.items) ? r.items : [],
+    subtotal: Number(r.subtotal) || 0,
+    total: Number(r.total) || 0,
+    paymentMethod: method,
+    status,
+  };
+}
+
+function snapMap<T>(
+  rows: T[],
+  getKey: (item: T) => string,
+  toRow: (item: T) => Record<string, unknown>
+): Map<string, string> {
+  const map = new Map<string, string>();
+  rows.forEach((item) => map.set(getKey(item), JSON.stringify(toRow(item))));
+  return map;
+}
+
+function formatOrderDate(value: string): string {
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? value : d.toLocaleString('pt-PT');
 }
 
 function getPaymentLabel(method: PaymentMethod): string {
@@ -696,6 +931,24 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const storageWarnedRef = useRef(false);
 
+  // Supabase: estado de sincronizacao e referencias
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(SUPABASE_ENABLED ? 'syncing' : 'local');
+  const [syncTick, setSyncTick] = useState(0);
+  const readyRef = useRef(false);
+  const dirtyRef = useRef(false);
+  const pendingRef = useRef(0);
+  const settingsSnapRef = useRef('');
+  const categorySnapRef = useRef<Map<string, string>>(new Map());
+  const productSnapRef = useRef<Map<string, string>>(new Map());
+  const zoneSnapRef = useRef<Map<string, string>>(new Map());
+  const initialRef = useRef({ settings, categories, products, zones: deliveryZones });
+  const settingsRef = useRef(settings);
+  const ordersRef = useRef(orders);
+  const viewRef = useRef(view);
+  settingsRef.current = settings;
+  ordersRef.current = orders;
+  viewRef.current = view;
+
   // Admin: Alteração de Palavra-passe
   const [currentPasswordInput, setCurrentPasswordInput] = useState('');
   const [newPasswordInput, setNewPasswordInput] = useState('');
@@ -768,6 +1021,217 @@ export default function App() {
     persist(STORAGE_KEYS.orders, orders);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orders]);
+
+  // ==================== SINCRONIZACAO COM SUPABASE ====================
+
+  const reportOk = () => {
+    dirtyRef.current = false;
+    setSyncStatus('online');
+  };
+
+  const reportFail = () => {
+    dirtyRef.current = true;
+    setSyncStatus('offline');
+  };
+
+  async function syncTable<T>(
+    table: string,
+    keyCol: string,
+    rows: T[],
+    getKey: (item: T) => string,
+    toRow: (item: T) => Record<string, unknown>,
+    snap: { current: Map<string, string> }
+  ): Promise<void> {
+    if (!SUPABASE_ENABLED || !readyRef.current) return;
+    const next = new Map<string, string>();
+    const upserts: Record<string, unknown>[] = [];
+    for (const item of rows) {
+      const row = toRow(item);
+      const key = getKey(item);
+      const serialized = JSON.stringify(row);
+      next.set(key, serialized);
+      if (snap.current.get(key) !== serialized) upserts.push(row);
+    }
+    const removed = Array.from(snap.current.keys()).filter((k) => !next.has(k));
+    if (upserts.length === 0 && removed.length === 0) return;
+
+    pendingRef.current += 1;
+    setSyncStatus('syncing');
+    try {
+      await sbUpsert(table, upserts, keyCol);
+      for (const key of removed) {
+        await sbDelete(table, keyCol, key);
+      }
+      snap.current = next;
+      reportOk();
+    } catch (err) {
+      console.warn(`Falha ao sincronizar ${table}:`, err);
+      reportFail();
+    } finally {
+      pendingRef.current -= 1;
+    }
+  }
+
+  const queuePendingOrder = (orderId: string) => {
+    const ids = loadFromStorage<string[]>(STORAGE_KEYS.pendingOrders, []);
+    if (ids.includes(orderId)) return;
+    try {
+      localStorage.setItem(STORAGE_KEYS.pendingOrders, JSON.stringify([...ids, orderId]));
+    } catch {
+      // Ignora falhas de acesso ao localStorage
+    }
+  };
+
+  const pushOrderRemote = async (order: Order): Promise<void> => {
+    if (!SUPABASE_ENABLED) return;
+    try {
+      await sbUpsert('store_orders', [orderToRow(order)], 'id');
+    } catch (err) {
+      console.warn('Falha ao enviar encomenda para o Supabase:', err);
+      queuePendingOrder(order.id);
+      reportFail();
+    }
+  };
+
+  const loadRemoteOrders = async (): Promise<void> => {
+    if (!SUPABASE_ENABLED || !readyRef.current) return;
+    try {
+      const rows = await sbSelect<OrderRow>('store_orders', 'select=*&order=created_at.desc&limit=500');
+      const remote = rows.map(rowToOrder);
+      setOrders((prev) => {
+        const remoteIds = new Set(remote.map((o) => o.id));
+        const localOnly = prev.filter((o) => !remoteIds.has(o.id));
+        return [...remote, ...localOnly];
+      });
+    } catch (err) {
+      console.warn('Falha ao carregar encomendas do Supabase:', err);
+    }
+  };
+
+  const loadRemote = async (isFirst: boolean): Promise<void> => {
+    if (!SUPABASE_ENABLED) return;
+    try {
+      const [sRows, cRows, pRows, zRows] = await Promise.all([
+        sbSelect<SettingsRow>('store_settings', 'select=*&id=eq.main'),
+        sbSelect<CategoryRow>('store_categories', 'select=name&order=name.asc'),
+        sbSelect<ProductRow>('store_products', 'select=*&order=name.asc'),
+        sbSelect<ZoneRow>('store_zones', 'select=*&order=fee.asc'),
+      ]);
+
+      const init = initialRef.current;
+      let cats = cRows.map((r) => r.name);
+      let prods = pRows.map(rowToProduct);
+      let zones = zRows.map(rowToZone);
+      const settingsRow: SettingsRow | null = sRows[0] ?? null;
+
+      // Primeiro arranque (sem linha "main"): semear as tabelas vazias. A linha "main" e gravada por ultimo.
+      if (!settingsRow) {
+        if (cats.length === 0) {
+          await sbUpsert('store_categories', init.categories.map((name) => ({ name })), 'name');
+          cats = [...init.categories];
+        }
+        if (prods.length === 0) {
+          await sbUpsert('store_products', init.products.map(productToRow), 'id');
+          prods = init.products.map((p) => ({ ...p }));
+        }
+        if (zones.length === 0) {
+          await sbUpsert('store_zones', init.zones.map(zoneToRow), 'id');
+          zones = init.zones.map((z) => ({ ...z }));
+        }
+        await sbUpsert('store_settings', [settingsToRow(init.settings)], 'id');
+      }
+
+      // Nao sobrepor alteracoes locais ainda por enviar
+      if (!isFirst && (pendingRef.current > 0 || dirtyRef.current)) return;
+
+      const merged = settingsRow ? mergeRemoteSettings(settingsRef.current, settingsRow) : settingsRef.current;
+      categorySnapRef.current = snapMap(cats, (c) => c, (c) => ({ name: c }));
+      productSnapRef.current = snapMap(prods, (p) => p.id, productToRow);
+      zoneSnapRef.current = snapMap(zones, (z) => z.id, zoneToRow);
+      settingsSnapRef.current = JSON.stringify(settingsToRow(merged));
+
+      setCategories(cats);
+      setProducts(prods);
+      setDeliveryZones(zones.length > 0 ? zones : init.zones);
+      setSettings(merged);
+      readyRef.current = true;
+      reportOk();
+
+      // Reenviar encomendas que ficaram por enviar (sem ligacao)
+      const pendingIds = loadFromStorage<string[]>(STORAGE_KEYS.pendingOrders, []);
+      if (pendingIds.length > 0) {
+        const toSend = ordersRef.current.filter((o) => pendingIds.includes(o.id));
+        try {
+          await sbUpsert('store_orders', toSend.map(orderToRow), 'id');
+          localStorage.setItem(STORAGE_KEYS.pendingOrders, '[]');
+        } catch {
+          // Tenta de novo no proximo ciclo
+        }
+      }
+      if (viewRef.current === 'admin') await loadRemoteOrders();
+    } catch (err) {
+      console.warn('Supabase indisponivel, a usar dados locais:', err);
+      reportFail();
+    }
+  };
+
+  // Carregamento inicial + actualizacao periodica
+  useEffect(() => {
+    if (!SUPABASE_ENABLED) return;
+    void loadRemote(true);
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (dirtyRef.current) setSyncTick((t) => t + 1);
+      if (pendingRef.current > 0) return;
+      void loadRemote(false);
+      if (viewRef.current === 'admin') void loadRemoteOrders();
+    }, 45000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Ao entrar no painel admin, carregar as encomendas
+  useEffect(() => {
+    if (view === 'admin') void loadRemoteOrders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
+
+  useEffect(() => {
+    if (!SUPABASE_ENABLED || !readyRef.current) return;
+    const row = settingsToRow(settings);
+    const serialized = JSON.stringify(row);
+    if (serialized === settingsSnapRef.current) return;
+    pendingRef.current += 1;
+    setSyncStatus('syncing');
+    sbUpsert('store_settings', [row], 'id')
+      .then(() => {
+        settingsSnapRef.current = serialized;
+        reportOk();
+      })
+      .catch((err) => {
+        console.warn('Falha ao sincronizar store_settings:', err);
+        reportFail();
+      })
+      .finally(() => {
+        pendingRef.current -= 1;
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings, syncTick]);
+
+  useEffect(() => {
+    void syncTable('store_categories', 'name', categories, (c) => c, (c) => ({ name: c }), categorySnapRef);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categories, syncTick]);
+
+  useEffect(() => {
+    void syncTable('store_products', 'id', products, (p) => p.id, productToRow, productSnapRef);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [products, syncTick]);
+
+  useEffect(() => {
+    void syncTable('store_zones', 'id', deliveryZones, (z) => z.id, zoneToRow, zoneSnapRef);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deliveryZones, syncTick]);
 
   useEffect(() => {
     if (deliveryZones.length > 0 && !deliveryZones.some((z) => z.id === selectedZoneId)) {
@@ -906,7 +1370,7 @@ export default function App() {
 
   // ==================== LÓGICA DO CHECKOUT ====================
 
-  const handleSubmitOrder = (e: React.FormEvent) => {
+  const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isSubmittingOrder) return;
 
@@ -934,68 +1398,83 @@ export default function App() {
       return;
     }
 
-    for (const item of cart) {
-      const latestProduct = products.find((p) => p.id === item.product.id);
-      const avail = latestProduct ? Math.max(0, Number(latestProduct.stock || 0)) : 0;
-      if (!latestProduct || !latestProduct.inStock || avail <= 0 || item.quantity > avail) {
-        setCheckoutError(
-          `Stock insuficiente para "${item.product.name}". Disponível: ${avail} unidade(s).`
-        );
+    setIsSubmittingOrder(true);
+    try {
+      // Com Supabase: confirmar o stock mais recente antes de aceitar a encomenda
+      let baseProducts = products;
+      if (SUPABASE_ENABLED && readyRef.current) {
+        try {
+          const rows = await sbSelect<ProductRow>('store_products', 'select=*');
+          baseProducts = rows.map(rowToProduct);
+          productSnapRef.current = snapMap(baseProducts, (p) => p.id, productToRow);
+          setProducts(baseProducts);
+        } catch {
+          baseProducts = products;
+        }
+      }
+
+      for (const item of cart) {
+        const latestProduct = baseProducts.find((p) => p.id === item.product.id);
+        const avail = latestProduct ? Math.max(0, Number(latestProduct.stock || 0)) : 0;
+        if (!latestProduct || !latestProduct.inStock || avail <= 0 || item.quantity > avail) {
+          setCheckoutError(
+            `Stock insuficiente para "${item.product.name}". Disponível: ${avail} unidade(s).`
+          );
+          return;
+        }
+      }
+
+      const currentKey = idempotencyRef.current ?? `${Date.now()}`;
+      const alreadyExists = orders.find((o) => o.idempotencyKey === currentKey);
+      if (alreadyExists) {
+        setLastOrder(alreadyExists);
+        setView('confirmation');
         return;
       }
-    }
 
-    setIsSubmittingOrder(true);
+      const orderNumber = `US-${Date.now().toString(36).toUpperCase().slice(-5)}${Math.floor(10 + Math.random() * 90)}`;
 
-    const currentKey = idempotencyRef.current ?? `${Date.now()}`;
-    const alreadyExists = orders.find((o) => o.idempotencyKey === currentKey);
-    if (alreadyExists) {
-      setLastOrder(alreadyExists);
-      setIsSubmittingOrder(false);
+      const newOrder: Order = {
+        id: orderNumber,
+        createdAt: new Date().toISOString(),
+        customerName: nameClean,
+        customerPhone: phoneDigits,
+        zoneName: selectedZone.name,
+        deliveryFee: selectedZone.fee,
+        items: cart.map((c) => ({
+          productId: c.product.id,
+          name: c.product.name,
+          price: c.product.price,
+          quantity: c.quantity,
+        })),
+        subtotal,
+        total: subtotal + selectedZone.fee,
+        paymentMethod,
+        status: 'Pendente',
+        idempotencyKey: currentKey,
+      };
+
+      setOrders((prev) => [newOrder, ...prev]);
+      setProducts(
+        baseProducts.map((prod) => {
+          const bought = cart.find((c) => c.product.id === prod.id);
+          if (!bought) return prod;
+          const nextStock = Math.max(0, Number(prod.stock || 0) - bought.quantity);
+          return {
+            ...prod,
+            stock: nextStock,
+            inStock: nextStock > 0,
+          };
+        })
+      );
+      void pushOrderRemote(newOrder);
+      setLastOrder(newOrder);
+      setCart([]);
       setView('confirmation');
-      return;
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    } finally {
+      setIsSubmittingOrder(false);
     }
-
-    const orderNumber = `US-${String(Math.floor(100000 + Math.random() * 900000))}`;
-
-    const newOrder: Order = {
-      id: orderNumber,
-      createdAt: new Date().toLocaleString('pt-PT'),
-      customerName: nameClean,
-      customerPhone: phoneDigits,
-      zoneName: selectedZone.name,
-      deliveryFee: selectedZone.fee,
-      items: cart.map((c) => ({
-        productId: c.product.id,
-        name: c.product.name,
-        price: c.product.price,
-        quantity: c.quantity,
-      })),
-      subtotal,
-      total: subtotal + selectedZone.fee,
-      paymentMethod,
-      status: 'Pendente',
-      idempotencyKey: currentKey,
-    };
-
-    setOrders((prev) => [newOrder, ...prev]);
-    setProducts((prev) =>
-      prev.map((prod) => {
-        const bought = cart.find((c) => c.product.id === prod.id);
-        if (!bought) return prod;
-        const nextStock = Math.max(0, Number(prod.stock || 0) - bought.quantity);
-        return {
-          ...prod,
-          stock: nextStock,
-          inStock: nextStock > 0,
-        };
-      })
-    );
-    setLastOrder(newOrder);
-    setCart([]);
-    setIsSubmittingOrder(false);
-    setView('confirmation');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // ==================== LÓGICA DO PAINEL ADMIN ====================
@@ -1304,7 +1783,7 @@ export default function App() {
     showToast('Bairro removido.');
   };
 
-  // CORRIGIDO: devolve o stock ao cancelar (e retira de novo se a encomenda for reactivada)
+  // Devolve o stock ao cancelar (e retira de novo se a encomenda for reactivada)
   const handleUpdateOrderStatus = (orderId: string, status: OrderStatus) => {
     const target = orders.find((o) => o.id === orderId);
     if (!target || target.status === status) return;
@@ -1324,9 +1803,9 @@ export default function App() {
       );
     }
 
-    setOrders((prev) =>
-      prev.map((o) => (o.id === orderId ? { ...o, status } : o))
-    );
+    const updated: Order = { ...target, status };
+    setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)));
+    void pushOrderRemote(updated);
     showToast(
       willCancel
         ? 'Encomenda cancelada e stock devolvido.'
@@ -1943,6 +2422,9 @@ export default function App() {
                 <p className="text-xs sm:text-sm text-slate-500">
                   Gerir produtos, categorias, logo, segurança e encomendas da URBANSHOP.
                 </p>
+                <p className="text-[11px] font-semibold text-slate-500 mt-1">
+                  {SYNC_LABELS[syncStatus]}
+                </p>
               </div>
               <button
                 type="button"
@@ -2545,7 +3027,7 @@ export default function App() {
                           <span className="font-mono font-extrabold text-sm text-[#0A192F]">
                             {order.id}
                           </span>
-                          <span className="text-xs text-slate-400 ml-2">{order.createdAt}</span>
+                          <span className="text-xs text-slate-400 ml-2">{formatOrderDate(order.createdAt)}</span>
                         </div>
                         <div className="flex items-center gap-2">
                           <select
@@ -2795,4 +3277,3 @@ export default function App() {
     </div>
   );
 }
-
